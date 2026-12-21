@@ -181,6 +181,7 @@ tbody tr:hover td{background:#fafaf7}
 /* ── Reconcile ── */
 .rec-panel{background:var(--white);border:2px solid var(--border);border-radius:var(--radius);padding:1rem 1.2rem;margin-bottom:1rem}
 .rec-panel.ok{border-color:var(--green-border);background:var(--green-bg)}
+.rec-panel.warn{border-color:var(--amber-border);background:var(--amber-bg)}
 .rec-panel.bad{border-color:var(--red-border);background:var(--red-bg)}
 .rec-title{font-weight:700;font-size:14px;margin-bottom:.6rem}
 .rec-grid{display:grid;grid-template-columns:1fr 1fr;gap:.5rem .75rem;font-size:13px}
@@ -1424,7 +1425,7 @@ async function loadPeriodForMonth(){
     if(countRecords.length>0){
       // ใช้ยอดนับล่าสุดจริง เรียงตาม counted_at — กันเรคคอร์ดตอนปิดก้อนที่ count_date=NULL ถูกหยิบมาเทียบผิด
       const latestCount=countRecords.reduce((a,b)=> (new Date(b.counted_at) > new Date(a.counted_at) ? b : a));
-      actualCash=String(latestCount.bal_real);
+      actualCash=String(latestCount.bal_real); _actualTyped=false;
     }
     document.getElementById('periodBar').style.display='flex';
   }catch(e){
@@ -1636,7 +1637,9 @@ async function autoOpening(){
   showLoading(false);
 }
 
+let _actualTyped=false;   // พิมพ์ยอดนับเองหลังโหลดข้อมูล/หลังยื่น
 function onActualChange(){
+  _actualTyped=true;
   actualCash=document.getElementById('actualInput').value;
   renderDiff(); renderReconcile();
 }
@@ -1730,16 +1733,30 @@ function renderAlerts(){
   document.getElementById('alertArea').innerHTML=h;
 }
 
+// เทียบยอดนับกับยอดบัญชี โดยคิดเงินสำรอง (เคสก้อน 12-03 · 21 ธ.ค.69: ก้อนติดลบ −782 นับได้ 8 จอขึ้นแดง "เกิน 790" ทั้งที่ยอดถูก)
+//  ยื่นปิดแล้ว = รู้เงินสำรอง → เทียบกับ บัญชี+สำรอง · ยังไม่ยื่นและติดลบ = บอกว่าต้องเบิกสำรองเท่าไหร่ (ยังตัดสินเกิน/ขาดไม่ได้)
+function reconInfo(book,actual,isNew){
+  const k=currentOpenKon, r2=x=>Math.round(x*100)/100;
+  const sent=!!k&&(k.status==='pending_review'||k.status==='pending_approve');
+  const reserve=sent&&book<-0.005?(parseFloat(k.reserve_amount)||0):0;
+  const need=!sent&&book<-0.005&&actual>=0?r2(actual-book):0;
+  // ใช้ตัวเลขที่ใหม่กว่า: ยอดที่ยื่นปิดก้อน หรือยอดที่นับ/กรอกหลังยื่น (ยอดนับของวันก่อนไม่เอามาเทียบ)
+  const sentActual=sent?(parseFloat(k.actual_cash)||0):null;
+  const last=(countRecords||[]).reduce((a,b)=>!a||new Date(b.counted_at)>new Date(a.counted_at)?b:a,null);
+  const fresh=isNew||_actualTyped||!sent||!last||Math.abs((parseFloat(last.bal_real)||0)-actual)>0.005||new Date(last.counted_at)>new Date(k.submitted_at||0);
+  const act=fresh?actual:sentActual;
+  return {actual:act, old:!fresh&&Math.abs(act-actual)>0.005?actual:null, diff:r2(act-book-reserve), reserve, need, sentActual:fresh&&sent&&Math.abs(sentActual-actual)>0.005?sentActual:null};
+}
 function renderCards(){
   const cl=closing();
   const actual=parseFloat(actualCash);
-  const diff=(!isNaN(actual)&&actualCash!=='')?(actual-cl):null;
+  const ri=(!isNaN(actual)&&actualCash!=='')?reconInfo(cl,actual):null, diff=ri?ri.diff:null;
   document.getElementById('cards').innerHTML=`
     <div class="card"><div class="card-lbl">ยอดตั้งต้น</div><div class="card-val mono">${fmt(parseFloat(currentPeriod?.open_bal)||0)}</div><div class="card-sub">บาท</div></div>
     <div class="card"><div class="card-lbl">รับเงินเพิ่ม</div><div class="card-val green mono">${fmt(totalInc())}</div><div class="card-sub">${transactions.filter(t=>t.tx_type==='income').length} รายการ</div></div>
     <div class="card"><div class="card-lbl">รายจ่ายรวม</div><div class="card-val red mono">${fmt(totalExp())}</div><div class="card-sub">${transactions.filter(t=>t.tx_type==='expense'&&!isKonDebt(t)).length} รายการ</div></div>
     <div class="card"><div class="card-lbl">ยอดตามบัญชี</div><div class="card-val ${cl<0?'red':cl<500?'amber':''} mono">${fmt(cl)}</div><div class="card-sub">บาท</div></div>
-    <div class="card"><div class="card-lbl">นับจริงได้</div><div class="card-val ${diff===null?'':diff<0?'red':diff===0?'green':'amber'} mono">${actualCash!==''?fmt(actual):'—'}</div><div class="card-sub">${diff===null?'ยังไม่ได้นับ':diff===0?'✅ ตรง':diff>0?`+${fmt(diff)} เกิน`:`${fmt(diff)} ขาด`}</div></div>
+    <div class="card"><div class="card-lbl">นับจริงได้</div><div class="card-val ${diff===null?'':ri.sentActual!==null?'red':ri.need?'amber':diff<0?'red':diff===0?'green':'amber'} mono">${ri?fmt(ri.actual):'—'}</div><div class="card-sub">${diff===null?'ยังไม่ได้นับ':ri.sentActual!==null?`ไม่ตรงกับที่ยื่น ${fmt(ri.sentActual)}`:ri.need?`ต้องเบิกสำรอง ${fmt(ri.need)}`:diff===0?'✅ ตรง':diff>0?`+${fmt(diff)} เกิน`:`${fmt(diff)} ขาด`}</div></div>
     <div class="card"><div class="card-lbl">คืนเงินสดย่อย</div><div class="card-val num-red mono">${fmt2(transactions.filter(t=>t.acc_code==='1111-10'&&!(t.description||'').includes('หนี้')).reduce((s,t)=>s+parseFloat(t.amount),0))}</div><div class="card-sub">บาท</div></div>
   `;
 }
@@ -1747,10 +1764,12 @@ function renderCards(){
 function renderDiff(){
   const actual=parseFloat(actualCash), book=closing(), el=document.getElementById('diffBadge');
   if(isNaN(actual)||actualCash===''){el.innerHTML='';return;}
-  const d=actual-book;
-  el.innerHTML=d===0?`<span class="diff-badge diff-ok">✅ ตรง</span>`
+  const ri=reconInfo(book,actual), d=ri.diff;
+  const src=ri.old!==null?`<span style="font-size:11px;color:var(--muted)">เทียบจากยอดที่ยื่น ${fmt2(ri.actual)} </span>`:'';
+  el.innerHTML=src+(ri.sentActual!==null?`<span class="diff-badge diff-bad">ไม่ตรงกับที่ยื่น ${fmt2(ri.sentActual)}</span>`:ri.need?`<span class="diff-badge diff-warn">ต้องเบิกสำรอง ${fmt2(ri.need)}</span>`
+    :d===0?`<span class="diff-badge diff-ok">✅ ตรง</span>`
     :d>0?`<span class="diff-badge diff-warn">▲ เกิน ${fmt2(d)}</span>`
-    :`<span class="diff-badge diff-bad">▼ ขาด ${fmt2(Math.abs(d))}</span>`;
+    :`<span class="diff-badge diff-bad">▼ ขาด ${fmt2(Math.abs(d))}</span>`);
 }
 
 function renderTable(){
@@ -1867,17 +1886,26 @@ ${ret>0?`<div style="color:var(--muted);padding-left:8px">คืนเงิน�
 el.innerHTML=html||'<p style="padding:14px;color:#888;font-size:13px">ยังไม่มีงวดที่ปิดแล้ว</p>';
 }
 function renderReconcile(){
-  const cl=closing(), actual=parseFloat(actualCash);
-  const has=!isNaN(actual)&&actualCash!=='', diff=has?(actual-cl):null;
+  const cl=closing(); let actual=parseFloat(actualCash);
+  const has=!isNaN(actual)&&actualCash!=='', ri=has?reconInfo(cl,actual):null, diff=has?ri.diff:null;
+  if(ri) actual=ri.actual;
   const panel=document.getElementById('recPanel'), title=document.getElementById('recTitle'), grid=document.getElementById('recGrid');
   if(!has){ panel.className='rec-panel'; title.textContent='📋 ยังไม่ได้นับเงิน'; grid.innerHTML=`<div style="grid-column:1/-1;color:var(--muted);font-size:12.5px">กรอกยอดที่นับจริงในช่องด้านบน แล้วระบบจะเปรียบเทียบให้อัตโนมัติ</div>`; }
-  else if(Math.abs(diff)<0.005){ panel.className='rec-panel ok'; title.textContent='✅ ยอดตรง — เงินสดย่อยถูกต้อง'; grid.innerHTML=recGridHTML(cl,actual,diff); }
-  else{ panel.className='rec-panel bad'; title.innerHTML=`🔴 ยอดต่างกัน <span class="mono"> ${fmt2(Math.abs(diff))} บาท</span> — ${diff<0?'เงินขาด ต้องตรวจสอบ':'เงินเกิน ตรวจสอบรายการ'}`; grid.innerHTML=recGridHTML(cl,actual,diff); }
+  else if(ri.sentActual!==null){ panel.className='rec-panel bad'; title.innerHTML=`🔴 ยอดที่ยื่นปิดก้อน (${fmt2(ri.sentActual)}) ไม่ตรงกับยอดที่นับ (${fmt2(actual)}) — ให้ตรวจสอบก่อนยืนยัน`; grid.innerHTML=recGridHTML(cl,actual,diff,ri); }
+  else if(ri.need){ panel.className='rec-panel warn'; title.innerHTML=`🟡 ก้อนติดลบ — ตอนปิดก้อนต้องเบิกเงินสำรอง <span class="mono">${fmt2(ri.need)}</span> บาท`; grid.innerHTML=recGridHTML(cl,actual,diff,ri); }
+  else if(Math.abs(diff)<0.005){ panel.className='rec-panel ok'; title.textContent='✅ ยอดตรง — เงินสดย่อยถูกต้อง'; grid.innerHTML=recGridHTML(cl,actual,diff,ri); }
+  else{ panel.className='rec-panel bad'; title.innerHTML=`🔴 ยอดต่างกัน <span class="mono"> ${fmt2(Math.abs(diff))} บาท</span> — ${diff<0?'เงินขาด ต้องตรวจสอบ':'เงินเกิน ตรวจสอบรายการ'}`; grid.innerHTML=recGridHTML(cl,actual,diff,ri); }
   // ── สรุปวงเงินก้อนก่อนหน้า ──
 }
-function recGridHTML(book,actual,diff){
-  return`<div class="rec-lbl">ยอดตามบัญชี</div><div class="rec-val">${fmt2(book)} บาท</div>
+function recGridHTML(book,actual,diff,ri){
+  const head=`<div class="rec-lbl">ยอดตามบัญชี</div><div class="rec-val">${fmt2(book)} บาท</div>
+    ${ri.reserve?`<div class="rec-lbl">+ เงินสำรอง (ยืม)</div><div class="rec-val">${fmt2(ri.reserve)} บาท</div>`:''}
     <div class="rec-lbl">นับเงินจริงได้</div><div class="rec-val">${fmt2(actual)} บาท</div>
+    ${ri.old!==null?`<div class="rec-lbl">ยอดนับครั้งก่อนยื่น</div><div class="rec-val">${fmt2(ri.old)} บาท</div>`:''}
+    ${ri.sentActual!==null?`<div class="rec-lbl">ยอดนับที่ยื่นปิดก้อน</div><div class="rec-val" style="color:var(--red)">${fmt2(ri.sentActual)} บาท</div>`:''}`;
+  if(ri.sentActual!==null) return head+`<div class="rec-lbl">สถานะ</div><div class="rec-val" style="font-size:12px">⚠️ ยอดที่ยื่นไม่ตรงกับที่นับ${Math.abs(diff)<0.005?` — ยอดที่นับ ${fmt2(actual)} ลงตัว ให้ส่งกลับแก้ไขแล้วยื่นใหม่`:''}</div>`;
+  if(ri.need) return head+`<div class="rec-lbl">สถานะ</div><div class="rec-val" style="font-size:12px">ถ้ายืมเงินมาใส่ ${fmt2(ri.need)} บาทพอดี = ยอดตรง</div>`;
+  return head+`
     <div class="rec-lbl">ผลต่าง</div><div class="rec-val" style="color:${Math.abs(diff)<0.005?'var(--green)':diff<0?'var(--red)':'var(--amber)'}">${Math.abs(diff)<0.005?'ตรง ✅':diff>0?`+ ${fmt2(diff)}`:` ${fmt2(diff)}`} บาท</div>
     <div class="rec-lbl">สถานะ</div><div class="rec-val" style="font-size:12px">${Math.abs(diff)<0.005?'เงินสดย่อยถูกต้อง':diff<0?'⚠️ เงินขาด ต้องตรวจสอบด่วน':'ℹ️ เงินเกิน ตรวจสอบรายการ'}</div>`;
 }
@@ -2290,7 +2318,8 @@ async function dailyCountSave(){
   const diff=real-book;
   const today=todayStr();
   _pendingDaily={book,real,diff,today};
-  const diffTxt=Math.abs(diff)<0.005?'<span style="color:var(--green)">✅ ยอดตรง</span>':`<span style="color:var(--red)">⚠️ ต่างกัน ${fmt2(Math.abs(diff))} บาท (${diff>0?'เกิน':'ขาด'})</span>`;
+  const ri=reconInfo(book,real,true), rd=ri.diff;
+  const diffTxt=ri.sentActual!==null?`<span style="color:var(--red)">⚠️ ไม่ตรงกับยอดที่ยื่นปิดก้อน ${fmt2(ri.sentActual)} บาท</span>`:ri.need?`<span style="color:var(--amber)">ก้อนติดลบ ต้องเบิกเงินสำรอง ${fmt2(ri.need)} บาท</span>`:Math.abs(rd)<0.005?'<span style="color:var(--green)">✅ ยอดตรง</span>':`<span style="color:var(--red)">⚠️ ต่างกัน ${fmt2(Math.abs(rd))} บาท (${rd>0?'เกิน':'ขาด'})</span>`;
   document.getElementById('dcInfo').innerHTML=`<b>วันที่:</b> ${today}<br><b>ยอดตามบัญชี:</b> ${fmt2(book)} บาท<br><b>นับจริงได้:</b> ${fmt2(real)} บาท<br><b>ผลต่าง:</b> ${diffTxt}`;
   document.getElementById('dcPin').value='';
   document.getElementById('dcPinStatus').textContent='';
@@ -3147,7 +3176,7 @@ async function submitKonForReview(){
     return;
   }
   showLoading(false);
-  closeModal('closeMonthModal');
+  closeModal('closeMonthModal'); _actualTyped=false;
   await loadCurrentKon();
   render();
   renderCloseKonArea();
@@ -3959,14 +3988,15 @@ function exportXLSX(){
 function exportPDF(){
   const runRows=withRunning();
   const expTotal=totalExp(), cl=closing();
-  const actual=parseFloat(actualCash);
+  let actual=parseFloat(actualCash);
   const hasActual=!isNaN(actual)&&actualCash!=='';
-  const diff=hasActual?actual-cl:null;
+  const ri=hasActual?reconInfo(cl,actual):null, diff=ri?ri.diff:null;
+  if(ri) actual=ri.actual;
   const map={};
   transactions.filter(t=>t.tx_type==='expense'&&!isKonDebt(t)).forEach(t=>{ const k=t.acc_code||'(ไม่ระบุ)'; map[k]=(map[k]||0)+(parseFloat(t.amount)||0); });
   const summaryRows=Object.entries(map).sort((a,b)=>b[1]-a[1]);
-  const diffColor=diff===null?'#888':Math.abs(diff)<0.005?'#1e8449':diff<0?'#c0392b':'#b7770d';
-  const diffText=diff===null?'ยังไม่ได้นับ':Math.abs(diff)<0.005?'✅ ตรง':diff<0?`ขาด ${fmt2(Math.abs(diff))} บาท`:`เกิน ${fmt2(diff)} บาท`;
+  const diffColor=diff===null?'#888':ri.sentActual!==null?'#c0392b':ri.need?'#b7770d':Math.abs(diff)<0.005?'#1e8449':diff<0?'#c0392b':'#b7770d';
+  const diffText=diff===null?'ยังไม่ได้นับ':ri.sentActual!==null?`ไม่ตรงกับยอดที่ยื่นปิดก้อน ${fmt2(ri.sentActual)} บาท`:ri.need?`ก้อนติดลบ ต้องเบิกสำรอง ${fmt2(ri.need)} บาท`:Math.abs(diff)<0.005?'✅ ตรง':diff<0?`ขาด ${fmt2(Math.abs(diff))} บาท`:`เกิน ${fmt2(diff)} บาท`;
   const tableRowsHTML=runRows.map(tx=>`<tr>
     <td>${fmtDate(tx.tx_date)}</td>
     <td style="text-align:center"><span class="${tx.tx_type==='expense'?'badge-exp':'badge-inc'}">${tx.tx_type==='expense'?'จ่าย':'รับ'}</span></td>
