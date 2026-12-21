@@ -20,7 +20,7 @@
 *{box-sizing:border-box;margin:0;padding:0}
 :root{
   --bg:#f5f3ee;--white:#fff;--dark:#1a1a1a;
-  --border:#e4e0d8;--border2:#ccc9c0;hhh
+  --border:#e4e0d8;--border2:#ccc9c0;
   --red:#c0392b;--red-bg:#fde8e8;--red-border:#f5b7b1;
   --green:#1e8449;--green-bg:#e8f5ee;--green-border:#a9dfbf;
   --amber:#b7770d;--amber-bg:#fef9e7;--amber-border:#f0c040;
@@ -3260,6 +3260,8 @@ function toggleRejectReason(){
   const row=document.getElementById('rejectReasonRow');
   const shown=row.style.display!=='none';
   row.style.display=shown?'none':'block';
+  // ช่องเหตุผลเปิดอยู่ = ปุ่มขวาคือการส่งกลับ ไม่ใช่การผ่านตรวจ/อนุมัติ
+  document.getElementById('btnConfirmReview').textContent=!shown?'↩ ยืนยันส่งกลับ':_reviewMode==='approve'?'✅ อนุมัติและปิดก้อน':'✅ ยืนยันผ่านตรวจ';
   if(!shown) document.getElementById('rejectReason').focus();
 }
 
