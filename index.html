@@ -819,18 +819,18 @@ tbody tr:hover td{background:#fafaf7}
     <label>ยอดตามบัญชี (บาท)</label>
     <input type="number" id="cmBook" readonly style="background:#f0f0f0;color:#555;font-family:'IBM Plex Mono',monospace">
   </div>
+  <div id="reserveRow" style="display:none;margin-bottom:8px">
+    <label style="font-size:12px;color:#b7770d;font-weight:600">❗ ยอดเบิกสำรอง (บาท) — ต้อง ≥ <span id="reserveMin"></span></label>
+    <input type="number" id="reserveInput" min="0" step="0.01" style="width:100%;border:1px solid #b7770d;border-radius:6px;padding:6px 10px;margin-top:4px" oninput="previewCloseMonth()">
+  </div>
   <div class="field">
     <label>นับเงินจริงได้ (บาท)</label>
     <input type="number" id="cmActual" placeholder="0" oninput="previewCloseMonth()">
   </div>
   <div id="cmDiffPreview"></div>
   <div class="field">
-    <label>หมายเหตุ (กรณียอดไม่ตรง ต้องอธิบาย)</label>
-    <textarea id="cmNote" placeholder="อธิบายสาเหตุที่ยอดต่างกัน..."></textarea>
-  </div>
-  <div id="reserveRow" style="display:none;margin-bottom:8px">
-    <label style="font-size:12px;color:#b7770d;font-weight:600">❗ ยอดเบิกสำรอง (บาท) — ต้อง ≥ <span id="reserveMin"></span></label>
-    <input type="number" id="reserveInput" min="0" step="0.01" style="width:100%;border:1px solid #b7770d;border-radius:6px;padding:6px 10px;margin-top:4px" oninput="previewCloseMonth()">
+    <label>หมายเหตุ (ถ้ามี)</label>
+    <textarea id="cmNote" placeholder="เช่น เบิกเงินเกินบัญชี"></textarea>
   </div>
   <div class="modal-btns">
     <button class="btn-cancel-sm" onclick="closeModal('closeMonthModal')">ยกเลิก</button>
@@ -887,6 +887,29 @@ tbody tr:hover td{background:#fafaf7}
 </div>
 
 
+
+<!-- ─── แก้ยอดนับของก้อนที่ปิดแล้ว (ผู้จัดการ) ─── -->
+<div class="modal-bg" id="fixKonModal">
+<div class="modal">
+  <h2 id="fixKonTitle">แก้ยอดนับ</h2>
+  <div style="background:var(--blue-bg);border:1px solid var(--blue-border);border-radius:8px;padding:10px 14px;font-size:12.5px;color:#1a5276;margin-bottom:1rem;line-height:1.7">
+    📌 ใช้เมื่อ <strong>ปิดก้อนไปแล้วแต่กรอกยอดนับหรือเงินสำรองผิด</strong> — ระบบแก้ยอดปิดก้อนนี้และยอดยกมาของก้อนถัดไปให้พร้อมกัน และบันทึกในประวัติ
+  </div>
+  <div class="field"><label>นับเงินจริงได้ที่ถูกต้อง (บาท)</label><input type="number" id="fixKonActual" min="0" step="0.01" oninput="previewFixKon()"></div>
+  <div class="field" id="fixKonReserveRow"><label>เงินสำรอง (ยืม) ที่ถูกต้อง (บาท)</label><input type="number" id="fixKonReserve" min="0" step="0.01" oninput="previewFixKon()"></div>
+  <div id="fixKonPreview"></div>
+  <div class="field"><label>เหตุผล — จำเป็น</label><textarea id="fixKonReason" maxlength="500" placeholder="เช่น กรอกยอดนับผิด"></textarea></div>
+  <div class="mgr-pin-wrap">
+    <label>🔑 PIN ผู้จัดการ — จำเป็น</label>
+    <input type="password" id="fixKonPin" class="mgr-pin-inp" maxlength="6" inputmode="numeric" placeholder="PIN" oninput="checkFixKonPin()" autocomplete="off">
+    <div class="mgr-pin-status" id="fixKonPinStatus"></div>
+  </div>
+  <div class="modal-btns">
+    <button class="btn-cancel-sm" onclick="closeModal('fixKonModal')">ปิด</button>
+    <button class="btn btn-dark btn-save" id="btnConfirmFixKon" onclick="doFixKon()" disabled style="opacity:.4">บันทึกยอดที่ถูก</button>
+  </div>
+</div>
+</div>
 
 <!-- ─── RETURN CASH MODAL ─── -->
 <div class="modal-bg" id="returnCashModal">
@@ -1155,6 +1178,7 @@ let pinBuffer = '';
 let month = '';              // 'YYYY-MM'
 let currentPeriod = null;    // row from petty_cash_periods
 let currentOpenKon = null;   // row from petty_cash_kon (status='open') หรือ null ถ้าไม่มีก้อนเปิด
+let periodKons = [];         // ทุกก้อนของงวด (ใช้ดูว่าก้อนไหนปิดแล้ว)
 let transactions = [];       // rows from petty_cash_transactions
 let countRecords = [];        // rows from petty_cash_counts
 let auditLog = [];           // rows from petty_cash_audit
@@ -1415,7 +1439,18 @@ async function loadTransactions(){
     .select('*').eq('period_id',currentPeriod.id)
     .order('tx_date',{ascending:true}).order('created_at',{ascending:true});
   transactions=data||[];
+  await loadPeriodKons();
 }
+// ── PC-KON-CLOSED-GUARD: ก้อนที่ปิดแล้ว = ห้ามเพิ่ม/ลบ/แก้ยอด (ฐานข้อมูลกันซ้ำอีกชั้น) ──
+async function loadPeriodKons(){
+  if(!currentPeriod){ periodKons=[]; return; }
+  const {data,error}=await sb.from('petty_cash_kon').select('*').eq('period_id',currentPeriod.id).order('kon_number',{ascending:true});
+  if(!error) periodKons=data||[];
+  else if(periodKons[0]?.period_id!==currentPeriod.id) periodKons=[];   // ไม่เอาก้อนของเดือนอื่นมาใช้
+}
+function isKonClosed(n){ return n!=null && periodKons.some(k=>k.kon_number===n&&k.status==='closed'); }
+function isMoneyRow(t){ return String(t.acc_code||'').startsWith('1111-'); }
+const KON_CLOSED_MSG='ก้อนนี้ปิดแล้ว ลบหรือแก้ยอดไม่ได้\nถ้ากรอกยอดนับผิด ให้ผู้จัดการใช้ปุ่ม "แก้ยอดนับ" ในหน้าปิดก้อน';
 async function loadCurrentKon(){
   if(!currentPeriod){ currentOpenKon=null; return; }
   try{
@@ -1739,8 +1774,11 @@ function renderTable(){
       :`<span style="color:var(--muted2);font-size:11px">—</span>`;
     const periodLocked=currentPeriod?.is_locked;
     const editDelBtns=`<button class="btn btn-sm btn-edit" onclick="openEditTx('${tx.id}')">แก้ไข</button><button class="btn btn-sm btn-del" onclick="deleteTx('${tx.id}')">ลบ</button>`;
+    const konClosed=isKonClosed(tx.kon_number);
     const actButtons=periodLocked
       ?`<span style="font-size:11px;color:var(--muted2)">🔒</span>`
+      :konClosed
+        ?`<span title="ก้อนนี้ปิดแล้ว" style="font-size:11px;color:var(--muted2);margin-right:4px">🔒 ปิดก้อนแล้ว</span>`+(isManager&&!isMoneyRow(tx)?`<button class="btn btn-sm btn-edit" title="แก้ได้เฉพาะหมวด หมายเหตุ และรูป" onclick="openEditTx('${tx.id}')">แก้ไข</button>`:'')
       :locked
         ?(isManager
             ?`<span title="รายการถูกล็อกจากการนับเงิน — ผู้จัดการแก้ไขได้ (ระบบจะบันทึก audit)" style="font-size:11px;color:var(--amber);margin-right:4px">🔓</span>`+editDelBtns
@@ -2352,7 +2390,12 @@ function openEditTx(id){
   const tx=transactions.find(t=>t.id===id);
   if(!tx) return;
   editTxWasLocked=false; insPendingId=null;
-  if(isTxLocked(tx)){
+  const konClosed=isKonClosed(tx.kon_number);
+  if(konClosed&&(currentRole!=='manager'||isMoneyRow(tx))){ alert(KON_CLOSED_MSG); return; }
+  if(konClosed){
+    if(!confirm('ก้อนนี้ปิดแล้ว แก้ได้เฉพาะหมวด หมายเหตุ และรูปใบเสร็จ\n(วันที่ ประเภท และจำนวนเงินแก้ไม่ได้)\n\nแก้ต่อไหม?')) return;
+    editTxWasLocked=true;
+  } else if(isTxLocked(tx)){
     if(currentRole!=='manager'){ alert('รายการนี้ถูกล็อกแล้ว ไม่สามารถแก้ไขได้'); return; }
     if(!confirm('⚠️ รายการนี้ถูกล็อกจากการนับเงินไปแล้ว\nการแก้ไขจะกระทบยอดที่นับ/ปิดก้อนไปก่อนหน้านี้\nระบบจะบันทึกการแก้ไขนี้ไว้ใน Audit\n\nยืนยันแก้ไขในฐานะผู้จัดการ?')) return;
     editTxWasLocked=true;
@@ -2638,6 +2681,18 @@ async function saveEntry(){
   }
   _incomeFormReady=false; // reset flag หลังผ่านแล้ว
 
+  // ก้อนที่ปิดแล้ว: กันก่อนอัปโหลดรูป (ฐานข้อมูลกันซ้ำ)
+  if(editTxId){
+    await loadPeriodKons();
+    const o=transactions.find(t=>t.id===editTxId);
+    if(o&&isKonClosed(o.kon_number)){
+      const kw=x=>['หนี้','สำรอง','คืนเงินสดย่อย'].map(w=>String(x||'').includes(w)).join();
+      if(date!==o.tx_date||Math.abs(amount-parseFloat(o.amount))>0.0001||formType!==(o.tx_type==='income'?'income':'expense')||isMoneyRow(o)||acct.startsWith('1111-')||kw(note)!==kw(o.description)){
+        alert('⛔ บันทึกไม่ได้\n\nก้อนนี้ปิดแล้ว แก้ได้เฉพาะหมวด หมายเหตุ และรูปใบเสร็จ'); return;
+      }
+    }
+  }
+
   // ── Step 0: ตัดสินเลขก้อนให้ถูกก่อนทำอย่างอื่น (กันหน้าเว็บค้าง) ──
   let konForSave=null, konWasStale=false;
   showLoading(true,'ตรวจสอบวงเงินก้อน...');
@@ -2746,6 +2801,8 @@ async function deleteTx(id){
   const tx=transactions.find(t=>t.id===id);
   if(!tx) return;
   if(currentPeriod?.is_locked){ alert('งวดนี้ปิดยอดแล้ว ไม่สามารถลบได้'); return; }
+  await loadPeriodKons();
+  if(isKonClosed(tx.kon_number)){ alert(KON_CLOSED_MSG); return; }
   let delWasLocked=false;
   if(isTxLocked(tx)){
     delWasLocked=true;
@@ -2755,7 +2812,17 @@ async function deleteTx(id){
   }
   showLoading(true,'กำลังลบรายการ...');
   try{
-    // ลบรูปภาพออกจาก Supabase Storage ก่อน
+    // ลบแถวก่อน + ดูผลจริง (เดิมลบรูปก่อนและไม่ดู error → ลบไม่สำเร็จแต่รูปหาย และขึ้นว่าลบแล้ว)
+    const {data:delRows,error:delErr}=await sb.from('petty_cash_transactions').delete().eq('id',id).select('id');
+    if(delErr) throw new Error(delErr.message);
+    if(!delRows||!delRows.length) throw new Error('ไม่พบรายการนี้แล้ว — รีเฟรชหน้า');
+    await addAudit('del',
+      `ลบรายการ | วันที่: ${fmtDate(tx.tx_date)} | ประเภท: ${tx.tx_type==='income'?'รับเงิน':'รายจ่าย'} | `+
+      `จำนวน: ${fmt2(tx.amount)} บาท | บัญชี: ${tx.acc_code||''} | `+
+      `ผู้ลบ: ${currentUser?.name||currentRole} (${currentRole})`+
+      (delWasLocked?` | ⚠️ ลบรายการที่ถูกล็อก (ผู้จัดการ override)`:'')
+    );
+    // แถวหายจริงแล้ว ค่อยลบรูปใบเสร็จ
     let imgUrls=[];
     try{ imgUrls=tx.image_urls?JSON.parse(tx.image_urls):[]; }catch{}
     if(imgUrls.length>0){
@@ -2766,14 +2833,6 @@ async function deleteTx(id){
       }).filter(Boolean);
       if(paths.length) await sb.storage.from('receipts').remove(paths);
     }
-    // ลบ transaction record
-    await sb.from('petty_cash_transactions').delete().eq('id',id);
-    await addAudit('del',
-      `ลบรายการ | วันที่: ${fmtDate(tx.tx_date)} | ประเภท: ${tx.tx_type==='income'?'รับเงิน':'รายจ่าย'} | `+
-      `จำนวน: ${fmt2(tx.amount)} บาท | บัญชี: ${tx.acc_code||''} | `+
-      `ผู้ลบ: ${currentUser?.name||currentRole} (${currentRole})`+
-      (delWasLocked?` | ⚠️ ลบรายการที่ถูกล็อก (ผู้จัดการ override)`:'')
-    );
     await loadTransactions();
     render();
     showToast('ลบรายการแล้ว','success');
@@ -2884,38 +2943,115 @@ document.addEventListener('keydown', e=>{
 function cancelKonBtnHtml(){
   return '<button class="btn no-print" onclick="openCancelKonModal()" style="display:block;width:100%;font-size:13.5px;padding:10px;margin-top:8px;background:#fff;color:var(--red);border:1px solid var(--red-border)">❌ ยกเลิกคำขอปิดก้อน (ผู้จัดการ)</button>';
 }
+// เตือนถ้ายอดหน้าหลัก (ทั้งงวด) ไม่เท่ายอดก้อนที่เปิดอยู่
+function konDriftHtml(kon){
+  if(!kon) return '';
+  const a=closing(), b=konClosing(kon.kon_number,kon.open_bal);
+  if(Math.abs(a-b)<0.005) return '';
+  return '<div style="background:var(--red-bg);border:1px solid var(--red-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.7;color:#7a0000">⚠️ <strong>ยอดไม่ตรงกัน '+fmt2(Math.abs(a-b))+' บาท</strong><br>หน้าหลัก '+fmt2(a)+' · ก้อนนี้ '+fmt2(b)+' — อย่าเพิ่งปิดก้อน แจ้งผู้ดูแลก่อน</div>';
+}
+// ก้อนที่ปิดล่าสุดที่ยังแก้ยอดนับได้ (ก้อนถัดไปต้องยังไม่ยื่นปิด)
+function fixableKon(){
+  if(currentRole!=='manager'||!currentPeriod||currentPeriod.is_locked||!periodKons.length) return null;
+  const last=periodKons[periodKons.length-1];
+  if(last.status==='closed') return last;
+  if(!['open','rejected'].includes(last.status)) return null;
+  const prev=periodKons.find(k=>k.kon_number===last.kon_number-1);
+  return prev&&prev.status==='closed'?prev:null;
+}
+function fixKonBtnHtml(){
+  const k=fixableKon();
+  return k?'<button class="btn no-print" onclick="openFixKonModal()" style="display:block;width:100%;font-size:13.5px;padding:10px;margin-top:8px;background:#fff;border:1px solid #bbb">แก้ยอดนับก้อน '+konCode(k.kon_number)+' ที่ปิดแล้ว (ผู้จัดการ)</button>':'';
+}
+let _fixKon=null;
+// ยอดบัญชีก่อนปิด = ไม่นับแถวคืนเงินที่ระบบสร้างตอนปิดก้อนนั้น
+function fixKonBook(k){
+  const own=transactions.filter(t=>t.kon_number===k.kon_number&&t.tx_type==='expense'&&t.acc_code==='1111-10'&&t.description==='คืนเงินสดย่อยก้อน '+konCode(k.kon_number)).reduce((a,t)=>a+parseFloat(t.amount||0),0);
+  return Math.round((konClosing(k.kon_number,k.open_bal)+own)*100)/100;
+}
+async function openFixKonModal(){
+  await loadTransactions();
+  const k=fixableKon(); if(!k){ showToast('ไม่มีก้อนที่แก้ยอดนับได้ตอนนี้','error'); await loadCurrentKon(); renderCloseKonArea(); return; }
+  _fixKon={id:k.id,no:k.kon_number,book:fixKonBook(k)};
+  document.getElementById('fixKonTitle').textContent='แก้ยอดนับก้อน '+konCode(k.kon_number);
+  document.getElementById('fixKonActual').value=k.cash_return;
+  document.getElementById('fixKonReserve').value=k.reserve;
+  document.getElementById('fixKonReserveRow').style.display=_fixKon.book<-0.005?'block':'none';
+  document.getElementById('fixKonReason').value=''; document.getElementById('fixKonPin').value=''; document.getElementById('fixKonPinStatus').textContent='';
+  openModal('fixKonModal'); document.getElementById('btnConfirmFixKon')._confirmedUser=null; previewFixKon();
+}
+function fixKonVals(){
+  const actual=parseFloat(document.getElementById('fixKonActual').value), neg=_fixKon.book<-0.005;
+  return {actual, reserve:neg?parseFloat(document.getElementById('fixKonReserve').value):0};
+}
+function previewFixKon(){
+  if(!_fixKon) return;
+  const {actual,reserve}=fixKonVals(), bad=isNaN(actual)||isNaN(reserve);
+  document.getElementById('fixKonPreview').innerHTML=bad?'':konBalanceHtml(_fixKon.book,reserve,actual);
+  const btn=document.getElementById('btnConfirmFixKon');
+  const ok=!bad&&actual>=0&&actual===konExpected(_fixKon.book,reserve)&&!!btn._confirmedUser;
+  btn.disabled=!ok; btn.style.opacity=ok?'1':'.4';
+}
+async function checkFixKonPin(){
+  const val=document.getElementById('fixKonPin').value, btn=document.getElementById('btnConfirmFixKon'), st=document.getElementById('fixKonPinStatus');
+  btn._confirmedUser=null; previewFixKon();
+  const seq=_pinReq('fixKonPin');
+  if(!pinReady(val,'fixKonPin')){ st.textContent=''; return; }
+  try{
+    const {data,error}=await pcCheckPin(val,['manager']);
+    if(_pinStale('fixKonPin',val,seq)) return;
+    if(error) throw new Error(error.message);
+    if(data){ btn._confirmedUser=data; st.textContent='✅ '+(data.name||'ผู้จัดการ'); st.style.color='var(--green)'; previewFixKon(); }
+    else { st.textContent='❌ รหัสไม่ถูกต้อง'; st.style.color='var(--red)'; document.getElementById('fixKonPin').value=''; }
+  }catch(e){ st.textContent='❌ '+e.message; st.style.color='var(--red)'; }
+}
+async function doFixKon(){
+  const btn=document.getElementById('btnConfirmFixKon'); if(!_fixKon||!btn._confirmedUser||btn.disabled) return;
+  const reason=(document.getElementById('fixKonReason').value||'').trim();
+  if(!reason){ showToast('ระบุเหตุผลที่แก้','error'); return; }
+  const {actual,reserve}=fixKonVals(); let res;
+  btn.disabled=true; showLoading(true,'กำลังแก้ยอดนับ...');
+  try{ res=await pcAct('pc_kon_fix_count',{p_pin:pcPinOf('fixKonPin'),p_kon_id:_fixKon.id,p_actual:actual,p_reserve:reserve,p_reason:reason}); }
+  catch(e){ showLoading(false); previewFixKon(); showToast('❌ แก้ไม่สำเร็จ: '+e.message,'error'); return; }
+  closeModal('fixKonModal');
+  await loadTransactions(); await loadCurrentKon(); await loadAudit(); render(); renderCloseKonArea();
+  showLoading(false);
+  try{ await sendTelegram('✏️ แก้ยอดนับก้อน '+res.kon_code+' (ปิดแล้ว)\n📥 นับ: '+fmt2(res.prev_actual)+' → '+fmt2(res.actual_cash)+' บาท\n🏦 สำรอง: '+fmt2(res.prev_reserve)+' → '+fmt2(res.reserve)+' บาท\n📝 เหตุผล: '+esc(reason)+'\n🔑 โดย: '+res.by); }catch(_){}
+  showToast('✅ แก้ยอดนับแล้ว ยอดก้อนถัดไปปรับให้แล้ว','ok');
+}
 function renderCloseKonArea(){
   const el=document.getElementById('closeKonArea');
   if(!el) return;
   const kon=currentOpenKon;
-  if(!kon){ el.innerHTML=''; return; }
-  let h='';
+  if(!kon){ el.innerHTML=fixKonBtnHtml(); return; }
+  let h=konDriftHtml(kon);
   if(kon.status==='open'){
-    h='<button class="btn btn-amber no-print" onclick="openCloseMonthModal()" style="display:block;width:100%;font-size:15px;padding:12px">📋 ยื่นขอปิดก้อนนี้</button>';
+    h+='<button class="btn btn-amber no-print" onclick="openCloseMonthModal()" style="display:block;width:100%;font-size:15px;padding:12px">📋 ยื่นขอปิดก้อนนี้</button>';
   } else if(kon.status==='pending_review'){
     const sat=kon.submitted_at?new Date(kon.submitted_at).toLocaleString('th-TH',{timeZone:'Asia/Bangkok'}):'—';
-    h='<div style="background:var(--amber-bg);border:1px solid var(--amber-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.8">⏳ <strong>รอผู้ตรวจสอบยืนยัน</strong><br>'
+    h+='<div style="background:var(--amber-bg);border:1px solid var(--amber-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.8">⏳ <strong>รอผู้ตรวจสอบยืนยัน</strong><br>'
      +'<span style="font-size:12px;color:#7a5500">ยื่นโดย: '+esc(kon.submitted_by||'—')+' · '+sat+'</span></div>';
     if(currentRole==='auditor'||currentRole==='manager')
       h+='<button class="btn btn-dark no-print" onclick="openReviewModal(\'review\')" style="display:block;width:100%;font-size:15px;padding:12px">🔍 ตรวจสอบและยืนยัน</button>';
     if(currentRole==='manager') h+=cancelKonBtnHtml();
   } else if(kon.status==='pending_approve'){
     const rat=kon.reviewed_at?new Date(kon.reviewed_at).toLocaleString('th-TH',{timeZone:'Asia/Bangkok'}):'—';
-    h='<div style="background:var(--green-bg);border:1px solid var(--green-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.8">🔍 <strong>ผ่านการตรวจสอบแล้ว — รอผู้จัดการอนุมัติ</strong><br>'
+    h+='<div style="background:var(--green-bg);border:1px solid var(--green-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.8">🔍 <strong>ผ่านการตรวจสอบแล้ว — รอผู้จัดการอนุมัติ</strong><br>'
      +'<span style="font-size:12px;color:var(--green)">ตรวจโดย: '+esc(kon.reviewed_by||'—')+' · '+rat+'</span></div>';
     if(currentRole==='manager')
       h+='<button class="btn btn-dark no-print" onclick="openReviewModal(\'approve\')" style="display:block;width:100%;font-size:15px;padding:12px">✅ อนุมัติและปิดก้อน</button>';
     if(currentRole==='manager') h+=cancelKonBtnHtml();
   } else if(kon.status==='rejected'){
-    h='<div style="background:var(--red-bg);border:1px solid var(--red-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.8">↩ <strong>ถูกส่งกลับแก้ไข</strong><br>'
+    h+='<div style="background:var(--red-bg);border:1px solid var(--red-border);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;line-height:1.8">↩ <strong>ถูกส่งกลับแก้ไข</strong><br>'
      +'<span style="font-size:12px;color:var(--red)">เหตุผล: '+esc(kon.rejection_reason||'—')+'</span></div>'
      +'<button class="btn btn-amber no-print" onclick="reopenKonForEdit()" style="display:block;width:100%;font-size:15px;padding:12px">✏️ แก้ไขและยื่นใหม่</button>';
   }
-  el.innerHTML=h;
+  el.innerHTML=h+fixKonBtnHtml();
 }
 async function openCloseMonthModal(){
   if(!currentPeriod){ showToast('ไม่พบงวดเดือนนี้','error'); return; }
   if(!currentOpenKon||currentOpenKon.status!=='open'){ showToast('ไม่พบก้อนที่เปิดอยู่','error'); return; }
+  await loadTransactions();   // ใช้ยอดล่าสุดจากฐานเสมอ
   const cl=konClosing(currentOpenKon.kon_number,currentOpenKon.open_bal);
   const lcd=lastTxDate();
   const closeDateEl=document.getElementById('closeDateDisplay');
@@ -2940,20 +3076,28 @@ async function openCloseMonthModal(){
   setTimeout(()=>document.getElementById('cmActual').focus(),200);
 }
 
+// ควรนับได้ = ยอดบัญชี + เงินสำรอง (เดิมเทียบกับยอดบัญชีเฉย ๆ → ก้อนติดลบขึ้นแดงทุกครั้งแม้กรอกถูก)
+function konExpected(book,reserve){ return Math.round((book+(book<-0.005?(reserve||0):0))*100)/100; }
+function konBalanceHtml(book,reserve,actual){
+  const exp=konExpected(book,reserve), diff=Math.round((actual-exp)*100)/100, ok=diff===0;
+  return `<div style="background:${ok?'var(--green-bg)':'var(--red-bg)'};border:1px solid ${ok?'var(--green-border)':'var(--red-border)'};border-radius:8px;padding:10px 14px;font-size:13px;margin:.5rem 0;line-height:1.8">
+      <div style="display:flex;justify-content:space-between"><span>ยอดตามบัญชี</span><span class="mono">${fmt2(book)} บาท</span></div>
+      ${book<-0.005?`<div style="display:flex;justify-content:space-between"><span>+ เงินสำรอง (ยืม)</span><span class="mono">${fmt2(reserve||0)} บาท</span></div>`:''}
+      <div style="display:flex;justify-content:space-between;font-weight:700"><span>ควรนับได้</span><span class="mono">${fmt2(exp)} บาท</span></div>
+      <div style="display:flex;justify-content:space-between"><span>นับจริงได้</span><span class="mono">${fmt2(actual)} บาท</span></div>
+      <div style="font-weight:700;margin-top:4px;color:${ok?'var(--green)':'var(--red)'}">${ok?'ลงตัว ✅':`ไม่ลงตัว ${diff<0?'ขาด':'เกิน'} ${fmt2(Math.abs(diff))} บาท — นับเงินใหม่ หรือเช็กรายการที่ลงไว้`}</div>
+    </div>`;
+}
 function previewCloseMonth(){
   const actual=parseFloat(document.getElementById('cmActual').value);
   const book=currentOpenKon?konClosing(currentOpenKon.kon_number,currentOpenKon.open_bal):closing();
-  if(isNaN(actual)){ document.getElementById('cmDiffPreview').innerHTML=''; return; }
-  const diff=actual-book;
-  const cls=Math.abs(diff)<0.005?'ok':'bad';
-  document.getElementById('cmDiffPreview').innerHTML=`
-    <div style="background:${cls==='ok'?'var(--green-bg)':'var(--red-bg)'};border:1px solid ${cls==='ok'?'var(--green-border)':'var(--red-border)'};border-radius:8px;padding:10px 14px;font-size:13px;margin:.5rem 0;line-height:1.8">
-      <div style="display:flex;justify-content:space-between"><span>ยอดตามบัญชี</span><span class="mono">${fmt2(book)} บาท</span></div>
-      <div style="display:flex;justify-content:space-between"><span>นับจริงได้</span><span class="mono">${fmt2(actual)} บาท</span></div>
-      <div style="display:flex;justify-content:space-between;font-weight:700;margin-top:4px"><span>ผลต่าง</span><span class="mono" style="color:${Math.abs(diff)<0.005?'var(--green)':diff<0?'var(--red)':'var(--amber)'}">
-        ${Math.abs(diff)<0.005?'ตรง ✅':diff<0?('ขาด '+fmt2(Math.abs(diff))+' บาท'):('เกิน '+fmt2(diff)+' บาท')}
-      </span></div>
-    </div>`;
+  const btn=document.getElementById('btnSubmitKon'), box=document.getElementById('cmDiffPreview');
+  const reserve=parseFloat(document.getElementById('reserveInput')?.value);
+  const setBtn=ok=>{ if(btn){ btn.disabled=!ok; btn.style.opacity=ok?'1':'.4'; } };
+  if(isNaN(actual)){ box.innerHTML=''; setBtn(false); return; }
+  if(book<-0.005&&isNaN(reserve)){ box.innerHTML='<div style="font-size:12.5px;color:#7a5500;margin:.5rem 0">กรอกยอดเบิกสำรองก่อน ระบบจึงจะบอกได้ว่าลงตัวไหม</div>'; setBtn(false); return; }
+  box.innerHTML=konBalanceHtml(book,reserve,actual);
+  setBtn(actual>=0&&actual===konExpected(book,reserve)&&!(book<-0.005&&reserve<Math.abs(book)-0.005));
 }
 
 // พนักงานกด "ยื่นขอปิดก้อน"
@@ -2964,8 +3108,6 @@ async function submitKonForReview(){
   if(isNaN(actual)||actual<0){ showToast('กรอกยอดเงินนับจริงให้ถูกต้อง','error'); return; }
 
   const bookClosing=konClosing(currentOpenKon.kon_number, currentOpenKon.open_bal);
-  const diff=actual-bookClosing;
-  if(Math.abs(diff)>0.005 && !note){ showToast('ยอดนับไม่ตรงบัญชี — กรอกหมายเหตุด้วย','error'); document.getElementById('cmNote')?.focus(); return; }
 
   let reserve=0;
   if(bookClosing<-0.005){
@@ -2980,6 +3122,9 @@ async function submitKonForReview(){
       showToast(`reserve ต้องไม่น้อยกว่า ${fmt2(Math.abs(bookClosing))} บาท`,'error'); return;
     }
   }
+
+  const expected=konExpected(bookClosing,reserve);
+  if(actual!==expected){ showToast(`ยอดไม่ลงตัว ปิดก้อนไม่ได้ — ควรนับได้ ${fmt2(expected)} บาท แต่กรอก ${fmt2(actual)} บาท`,'error'); return; }
 
   const submittedBy=currentUser?.name||currentRole||'staff';
   const konTxDates=transactions.filter(t=>t.kon_number===currentOpenKon.kon_number).map(t=>t.tx_date).filter(Boolean).sort();
@@ -3043,15 +3188,9 @@ async function openReviewModal(mode){
 
   const actual=kon.actual_cash||0;
   const bookCl=konClosing(kon.kon_number,kon.open_bal);
-  const diff=actual-bookCl;
   document.getElementById('reviewKonSummary').innerHTML=`
     <div style="font-weight:700;margin-bottom:6px">ก้อน ${konCode(kon.kon_number)} — ยื่นโดย ${esc(kon.submitted_by||'—')}</div>
-    <div style="display:flex;justify-content:space-between"><span>ยอดตามบัญชี</span><span class="mono">${fmt2(bookCl)} บาท</span></div>
-    <div style="display:flex;justify-content:space-between"><span>นับจริง</span><span class="mono">${fmt2(actual)} บาท</span></div>
-    <div style="display:flex;justify-content:space-between;font-weight:700"><span>ผลต่าง</span><span class="mono" style="color:${Math.abs(diff)<0.005?'var(--green)':diff<0?'var(--red)':'var(--amber)'}">
-      ${Math.abs(diff)<0.005?'ตรง ✅':diff<0?('ขาด '+fmt2(Math.abs(diff))+' บาท'):('เกิน '+fmt2(diff)+' บาท')}
-    </span></div>
-    ${(kon.reserve_amount||0)>0?`<div style="display:flex;justify-content:space-between"><span>เงินสำรอง</span><span class="mono">${fmt2(kon.reserve_amount)} บาท</span></div>`:''}
+    ${konBalanceHtml(bookCl,parseFloat(kon.reserve_amount)||0,parseFloat(actual)||0)}
     ${kon.close_note?`<div style="margin-top:6px;font-size:12px;color:#7a5500">📝 หมายเหตุ: ${esc(kon.close_note)}</div>`:''}
   `;
   openModal('reviewKonModal');
@@ -4797,11 +4936,12 @@ async function doLabourPay(){
   if(LAB.denied || !currentPin){ showToast(LAB_DENIED_MSG,'error'); return; }
   showLoading(true,'บันทึกการจ่าย...');
   try{
+    const rk=await resolveOpenKonForSave(); if(!rk.ok) throw new Error(rk.msg);   // กันหน้าค้างลงเข้าก้อนที่ปิดแล้ว
     const {data,error} = await sb.rpc('fr_labour_pay_batch',{
       p_pin: currentPin,
       p_tx_date: todayStr(),
       p_period_id: currentPeriod.id,
-      p_kon_number: currentOpenKon ? currentOpenKon.kon_number : null,
+      p_kon_number: rk.kon.kon_number,
       p_by_name: (currentUser&&currentUser.name) || currentRole,
       p_items: items,
       p_others: LAB_BASKET
@@ -4871,7 +5011,7 @@ function closeModal(id){ _pinInvalidate(id); document.getElementById(id).classLi
 function closeForm(){ closeModal('formModal'); }
 
 document.addEventListener('click',e=>{
-  ['formModal','closeMonthModal','reviewKonModal','preCountModal','wrAuditModal','wrMgrModal','countAuditModal','deleteCountModal','returnCashModal','labourPayModal','labourOtherModal'].forEach(id=>{
+  ['formModal','closeMonthModal','reviewKonModal','preCountModal','wrAuditModal','wrMgrModal','countAuditModal','deleteCountModal','returnCashModal','fixKonModal','labourPayModal','labourOtherModal'].forEach(id=>{
     const el=document.getElementById(id);
     if(el&&el.classList.contains('open')&&e.target===el) closeModal(id);
   });
@@ -4879,7 +5019,7 @@ document.addEventListener('click',e=>{
 });
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
-    ['formModal','closeMonthModal','reviewKonModal','preCountModal','wrAuditModal','wrMgrModal','countAuditModal','deleteCountModal','returnCashModal','labourPayModal','labourOtherModal'].forEach(id=>{ const el=document.getElementById(id); if(el&&el.classList.contains('open')) closeModal(id); });
+    ['formModal','closeMonthModal','reviewKonModal','preCountModal','wrAuditModal','wrMgrModal','countAuditModal','deleteCountModal','returnCashModal','fixKonModal','labourPayModal','labourOtherModal'].forEach(id=>{ const el=document.getElementById(id); if(el&&el.classList.contains('open')) closeModal(id); });
   }
 });
 
